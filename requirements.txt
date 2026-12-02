@@ -1,0 +1,9 @@
+# For running umap_cluster.py on a normal (CPU) machine, e.g. Colab --from-umap re-clustering.
+# Same versions as the Modal CPU launcher, so results match.
+numpy
+scipy
+pandas
+plotly
+umap-learn==0.5.12
+hdbscan==0.8.44
+modal
