@@ -29,7 +29,7 @@ volume = modal.Volume.from_name("fish-umap", create_if_missing=True)
 
 image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("numpy", "scipy", "pandas", "plotly",
+    .pip_install("numpy", "scipy", "pandas", "plotly", "matplotlib",
                  # pinned to the versions your Colab used, so results can be reproduced
                  "umap-learn==0.5.12", "hdbscan==0.8.44")
     .add_local_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "umap_cluster.py"),
@@ -68,7 +68,8 @@ def write_run_info(path, info):
 )
 def run_umap(files: list, n_fit: int, n_neighbors: int, min_cluster_size: int,
              cluster_all: bool, plot_points: int, tag: str, sample_method: str, every: int, umap_seed: int,
-             code_ver: str, settings: dict):
+             code_ver: str, settings: dict,
+             min_dist: float, min_samples: int, cluster_selection: str, umap_only: bool):
     import subprocess
     import sys
     import time
@@ -82,14 +83,22 @@ def run_umap(files: list, n_fit: int, n_neighbors: int, min_cluster_size: int,
            "--html", f"/data/Fish_sound_diversity_{tag}.html",
            "--n-fit", str(n_fit),
            "--n-neighbors", str(n_neighbors),
+           "--min-dist", str(min_dist),
+           "--cluster-selection", cluster_selection,
+           "--diag-png", f"/data/umap_diag_{tag}.png",
            "--min-cluster-size", str(min_cluster_size),
            "--plot-points", str(plot_points),
            "--sample-method", sample_method,
-           "--code-version", code_ver]
+           "--code-version", code_ver,
+           "--save-umap", f"/data/umap_{tag}.npz"]   # keep UMAP results for --from-umap
+    if umap_only:
+        cmd.append("--umap-only")         # stop after UMAP (testing UMAP settings)
     if every > 0:
         cmd += ["--every", str(every)]
     if umap_seed >= 0:
         cmd += ["--umap-seed", str(umap_seed)]
+    if min_samples > 0:
+        cmd += ["--min-samples", str(min_samples)]
     if cluster_all:
         cmd.append("--cluster-all")
     subprocess.run(cmd, check=True)
@@ -103,12 +112,24 @@ def run_umap(files: list, n_fit: int, n_neighbors: int, min_cluster_size: int,
 def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neighbors: int = 100,
          min_cluster_size: int = 150, cluster_all: bool = False, plot_points: int = 200_000,
          tag: str = "", sample_method: str = "day", every: int = 0,
-         umap_seed: int = -1):
+         umap_seed: int = -1, min_dist: float = 0.1, min_samples: int = 0,
+         cluster_selection: str = "eom", umap_only: bool = False):
+    # Stop before starting anything on Modal if HDBSCAN would need impossible memory
+    # (min_samples defaults to min_cluster_size; see umap_cluster.py).
+    if not umap_only and min_samples == 0 and min_cluster_size > 1000:
+        raise SystemExit(f"--min-cluster-size {min_cluster_size} needs --min-samples too "
+                         f"(e.g. --min-samples 50), or use --umap-only to skip clustering.")
+    if not tag and umap_only:
+        fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
+        tag = f"{fit}_nn{n_neighbors}" + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+            + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + "_umap"
     # Name outputs after the settings so parallel runs never overwrite each other,
     # e.g. UMAP_coordinates_fit600000_nn15_mcs150.csv
     if not tag:
         fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
-        tag = f"{fit}_nn{n_neighbors}_mcs{min_cluster_size}" + ("_all" if cluster_all else "") \
+        tag = f"{fit}_nn{n_neighbors}" + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+            + f"_mcs{min_cluster_size}" + (f"_ms{min_samples}" if min_samples > 0 else "") \
+            + ("_leaf" if cluster_selection == "leaf" else "") + ("_all" if cluster_all else "") \
             + (f"_seed{umap_seed}" if umap_seed >= 0 else "")
     ver = code_version()
     print(f"Output tag: {tag} | code version: {ver}")
@@ -116,11 +137,14 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
         print("Warning: uncommitted changes; this run can't be traced to an exact commit.")
     settings = dict(files=files, n_fit=n_fit, n_neighbors=n_neighbors,
                     min_cluster_size=min_cluster_size, cluster_all=cluster_all,
-                    sample_method=sample_method, every=every, umap_seed=umap_seed)
+                    sample_method=sample_method, every=every, umap_seed=umap_seed,
+                    min_dist=min_dist, min_samples=min_samples, cluster_selection=cluster_selection,
+                    umap_only=umap_only)
     run_umap.remote([f.strip() for f in files.split(",")], n_fit, n_neighbors,
                     min_cluster_size, cluster_all, plot_points, tag, sample_method, every, umap_seed,
-                    ver, settings)
+                    ver, settings, min_dist, min_samples, cluster_selection, umap_only)
     print("Done. Download with:\n"
           f"  modal volume get fish-umap /UMAP_coordinates_{tag}.csv .\n"
           f"  modal volume get fish-umap /Fish_sound_diversity_{tag}.html .\n"
-          f"  modal volume get fish-umap /run_info_{tag}.json .")
+          f"  modal volume get fish-umap /run_info_{tag}.json .\n"
+          f"  modal volume get fish-umap /umap_diag_{tag}.png .")

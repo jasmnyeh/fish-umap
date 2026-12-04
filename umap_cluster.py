@@ -153,7 +153,7 @@ def center_unit_rows(B):
 # ===========================================================================
 # 5. ONE 1-D UMAP (called once for rhythm features, once for spectra)
 # ===========================================================================
-def umap_1d(X, fit_idx, rest_idx, n_neighbors, chunk, gpu=False, seed=None):
+def umap_1d(X, fit_idx, rest_idx, n_neighbors, chunk, gpu=False, seed=None, min_dist=0.1):
     # X        : feature table (one row per detection)
     # fit_idx  : row numbers of the fitting sample
     # rest_idx : row numbers of all other detections (placed afterwards with .transform)
@@ -163,6 +163,9 @@ def umap_1d(X, fit_idx, rest_idx, n_neighbors, chunk, gpu=False, seed=None):
     # low_memory is a CPU (pynndescent) option; leave it out on the GPU path so
     # cuml.accel has no reason to fall back to the CPU
     kw = {} if gpu else {'low_memory': True}   # extra settings passed to UMAP below
+    # min_dist: how tightly UMAP may pack similar points (0 = as tight as possible; good for
+    # clustering, since dense groups stay dense). 0.1 is UMAP's default, used by the notebook.
+    kw['min_dist'] = min_dist
     if seed is not None:
         # Reproducible, but on the CPU umap-learn then runs single-threaded (much slower).
         # transform_seed (default 42) already fixes the randomness of .transform().
@@ -241,6 +244,29 @@ def bin_by_umap(emb, X, width=0.5):
 
 
 # ===========================================================================
+# 6b. DIAGNOSTIC FIGURE: is there density structure for HDBSCAN to find?
+# ===========================================================================
+def save_diagnostic(path, umap_temporal, umap_spectral, title=''):
+    """Histograms of each UMAP axis + 2-D density (log colour), saved as a PNG."""
+    import matplotlib
+    matplotlib.use('Agg')                 # draw to a file; no screen needed
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(1, 3, figsize=(16, 4.5))
+    ax[0].hist(umap_temporal, bins=300)   # how many detections at each position on the axis
+    ax[0].set_title('UMAP-Temporal: detections per position')
+    ax[1].hist(umap_spectral, bins=300)
+    ax[1].set_title('UMAP-Spectral: detections per position')
+    h = ax[2].hexbin(umap_temporal, umap_spectral, gridsize=200, bins='log', cmap='viridis')
+    fig.colorbar(h, ax=ax[2], label='detections (log)')
+    ax[2].set_title('2-D density')
+    fig.suptitle(title)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    log(f'saved diagnostic figure {path}')
+
+
+# ===========================================================================
 # 7. THE INTERACTIVE FIGURE (same layout as the notebook), saved as HTML
 # ===========================================================================
 def save_figure(path, umap_temporal, umap_spectral, cluster, temporal_matrix, spectral_matrix,
@@ -310,6 +336,15 @@ def main():
     p.add_argument('--every', type=int, default=None,
                    help="with --sample-method every: take every k-th detection (overrides --n-fit)")
     p.add_argument('--n-neighbors', type=int, default=100)
+    p.add_argument('--min-dist', type=float, default=0.1,
+                   help='UMAP min_dist (0.1 = UMAP default; 0 packs similar points tightly)')
+    p.add_argument('--min-samples', type=int, default=None,
+                   help='HDBSCAN min_samples (default: same as --min-cluster-size)')
+    p.add_argument('--cluster-selection', choices=['eom', 'leaf'], default='eom',
+                   help="HDBSCAN cluster_selection_method: 'eom' (default; fewer, larger clusters) "
+                        "or 'leaf' (the smallest dense groups)")
+    p.add_argument('--diag-png', default=None,
+                   help='save histograms + 2-D density of the UMAP coordinates to this PNG')
     p.add_argument('--min-cluster-size', type=int, default=150)
     p.add_argument('--cluster-all', action='store_true',
                    help='run HDBSCAN on all points instead of sample + approximate_predict')
@@ -334,6 +369,13 @@ def main():
     p.add_argument('--code-version', default='unknown',
                    help='git commit of this code (filled in by the Modal launchers)')
     a = p.parse_args()                    # a.n_fit, a.gpu, ... now hold the chosen values
+    # HDBSCAN's min_samples defaults to min_cluster_size. It is the number of neighbours
+    # found for EVERY point, so e.g. 20,000 x 4.3 million points = 86 billion neighbour
+    # distances: far more than any memory. Stop now instead of failing after UMAP.
+    if not a.umap_only and a.min_samples is None and a.min_cluster_size > 1000:
+        p.error(f'--min-cluster-size {a.min_cluster_size} without --min-samples would make HDBSCAN '
+                f'find {a.min_cluster_size} neighbours for every point (too much memory). '
+                f'Add e.g. --min-samples 50.')
 
     # ---- record how this run was made ----
     if a.gpu:
@@ -372,6 +414,8 @@ def main():
         if a.html and not has_heat:
             log('note: no heatmap data in this file (first run had no --html); skipping figure')
             a.html = None
+        if a.diag_png:
+            save_diagnostic(a.diag_png, umap_temporal, umap_spectral, a.from_umap)
     else:
         # ---- step 1: load and merge ----
         t, pi, sp, PI, f = load_features(a.files)
@@ -394,12 +438,12 @@ def main():
 
         # ---- step 5: the two 1-D UMAPs; after each, compute heatmap data and free the features ----
         log('UMAP: temporal rhythm features')
-        umap_temporal = umap_1d(pi, fit_idx, rest_idx, a.n_neighbors, a.chunk, a.gpu, a.umap_seed)
+        umap_temporal = umap_1d(pi, fit_idx, rest_idx, a.n_neighbors, a.chunk, a.gpu, a.umap_seed, a.min_dist)
         temporal_matrix = bin_by_umap(umap_temporal, pi, a.bin_width) if a.html else None
         del pi                                # rhythm features no longer needed: free ~2.5 GB
         gc.collect()
         log('UMAP: spectral features')
-        umap_spectral = umap_1d(sp, fit_idx, rest_idx, a.n_neighbors, a.chunk, a.gpu, a.umap_seed)
+        umap_spectral = umap_1d(sp, fit_idx, rest_idx, a.n_neighbors, a.chunk, a.gpu, a.umap_seed, a.min_dist)
         spectral_matrix = bin_by_umap(umap_spectral, sp, a.bin_width) if a.html else None
         del sp                                # spectra no longer needed
         gc.collect()
@@ -413,6 +457,10 @@ def main():
             np.savez(a.save_umap, t=t, umap_temporal=umap_temporal, umap_spectral=umap_spectral,
                      fit_mask=fit_mask, PI=PI, f=f, code_version=a.code_version, **extra)
             log(f'saved UMAP results to {a.save_umap}')
+        if a.diag_png:
+            save_diagnostic(a.diag_png, umap_temporal, umap_spectral,
+                            f'n_neighbors={a.n_neighbors}, min_dist={a.min_dist}, '
+                            f'{len(fit_idx):,} fitted / {n:,} detections')
         if a.umap_only:
             log('--umap-only: stopping before clustering')
             return
@@ -420,21 +468,26 @@ def main():
     # ---- HDBSCAN clustering on the 2-D points (rhythm UMAP, spectral UMAP) ----
     import hdbscan                        # imported late for the same reason as umap (cuml.accel)
     Y = np.column_stack((umap_temporal, umap_spectral)).astype(np.float64)   # N x 2 array
+    # min_samples: how many neighbours define "dense" (bigger = smoother, more noise);
+    # None = same as min_cluster_size. cluster_selection_method: 'eom' or 'leaf'.
+    hkw = dict(min_cluster_size=a.min_cluster_size, min_samples=a.min_samples,
+               cluster_selection_method=a.cluster_selection)
     if a.cluster_all:
         # cluster every detection directly (like the notebook)
         log(f'HDBSCAN on all {n:,} points')
-        labels = hdbscan.HDBSCAN(min_cluster_size=a.min_cluster_size).fit(Y).labels_
+        labels = hdbscan.HDBSCAN(**hkw).fit(Y).labels_
     else:
         # cluster the sample, then assign the rest to the nearest existing cluster
         log(f'HDBSCAN on {len(fit_idx):,} sampled points')
-        cl = hdbscan.HDBSCAN(min_cluster_size=a.min_cluster_size,
-                             prediction_data=True).fit(Y[fit_idx])   # prediction_data: needed below
+        cl = hdbscan.HDBSCAN(prediction_data=True, **hkw).fit(Y[fit_idx])   # prediction_data: needed below
         labels = np.empty(n, dtype=np.int64)
         labels[fit_idx] = cl.labels_      # sample's labels come straight from the fit
         for i in range(0, len(rest_idx), a.chunk):   # the rest, in batches
             sel = rest_idx[i:i + a.chunk]
             labels[sel], _ = hdbscan.approximate_predict(cl, Y[sel])  # (labels, strengths)
     cluster = labels + 1  # 0 = noise, as in the notebook
+    n_clusters = int(cluster.max())       # clusters are numbered 1..n_clusters
+    log(f'HDBSCAN result: {n_clusters} clusters, {np.mean(cluster == 0):.1%} of detections are noise')
 
     # ---- save the CSV (one row per detection, in time order) ----
     df = pd.DataFrame({'MATLAB Time': t, 'UMAP_Temporal': umap_temporal,

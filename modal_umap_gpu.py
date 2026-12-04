@@ -23,9 +23,9 @@ How it fits together
 To redo only the clustering (e.g. another --min-cluster-size) without repeating UMAP, run
 umap_cluster.py --from-umap on the saved .npz (see the reply that came with this file).
 """
-import os
+import os                                 # file paths
 
-import modal
+import modal                              # Modal's Python library
 
 # An "App" groups the functions Modal runs; the name appears on the Modal website.
 app = modal.App("fish-umap-gpu")
@@ -57,7 +57,7 @@ image = (
         "cuml-cu13==26.10.*",             # NVIDIA cuML for CUDA 13 (contains cuml.accel)
         # versions inside cuml.accel's tested ranges; cuML recommends numba<0.62
         "umap-learn>=0.5.7,<=0.5.12", "hdbscan>=0.8.39,<=0.8.44", "numba<0.62",
-        "scipy", "pandas", "plotly",      # loading .mat files, the CSV, the HTML figure
+        "scipy", "pandas", "plotly", "matplotlib",   # .mat files, CSV, HTML figure, diagnostic PNG
     )
     # copy umap_cluster.py (from the same folder as this file) into the image
     .add_local_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "umap_cluster.py"),
@@ -100,7 +100,8 @@ def write_run_info(path, info):
 )
 def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: int,
                  cluster_all: bool, plot_points: int, tag: str, sample_method: str, every: int, umap_seed: int,
-                 code_ver: str, settings: dict):
+                 code_ver: str, settings: dict,
+                 min_dist: float, min_samples: int, cluster_selection: str, umap_only: bool):
     import subprocess                     # lets Python start another program (the script)
     import time
     started = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -130,6 +131,8 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
              "--html", "unused.html",     # makes step 1 compute the heatmap data (figure is made in step 2)
              "--n-fit", str(n_fit),       # all numbers must be text on a command line, hence str()
              "--n-neighbors", str(n_neighbors),
+             "--min-dist", str(min_dist),     # UMAP packing (0 = tight)
+             "--diag-png", f"/data/umap_diag_{tag}.png",   # histograms + 2-D density
              "--sample-method", sample_method,
              "--save-umap", npz,          # save the UMAP results ...
              "--umap-only",               # ... and stop before clustering
@@ -143,14 +146,24 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
     subprocess.run(step1, check=True)
     volume.commit()                       # keep the .npz even if step 2 fails
 
+    if umap_only:                         # --umap-only: testing UMAP settings, no clustering
+        write_run_info(f"/data/run_info_{tag}.json",
+                       dict(tag=tag, code_version=code_ver, settings=settings, gpu="L4",
+                            started=started, finished=time.strftime("%Y-%m-%d %H:%M:%S")))
+        volume.commit()
+        return
+
     # ---- step 2 command: plain `python` (no -m cuml.accel), so HDBSCAN runs on the CPU
     step2 = ["python", "-u", "/root/umap_cluster.py",
              "--from-umap", npz,          # start from step 1's results
              "--out", f"/data/UMAP_coordinates_{tag}.csv",        # results go into the volume
              "--html", f"/data/Fish_sound_diversity_{tag}.html",
              "--min-cluster-size", str(min_cluster_size),
+             "--cluster-selection", cluster_selection,   # 'eom' or 'leaf'
              "--plot-points", str(plot_points),
              "--code-version", code_ver]
+    if min_samples > 0:                   # 0 (the default) = same as min_cluster_size
+        step2 += ["--min-samples", str(min_samples)]
     if cluster_all:
         step2.append("--cluster-all")
     subprocess.run(step2, check=True)
@@ -161,16 +174,32 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
     volume.commit()                       # save the new files in the volume permanently
 
 
+# ---------------------------------------------------------------------------
+# The function that runs ON YOUR SIDE when you type `modal run modal_umap_gpu.py ...`.
+# Each parameter becomes a command-line option: n_fit -> --n-fit, cluster_all -> --cluster-all.
+# ---------------------------------------------------------------------------
 @app.local_entrypoint()
 def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neighbors: int = 100,
          min_cluster_size: int = 150, cluster_all: bool = True, plot_points: int = 200_000,
          tag: str = "", sample_method: str = "day", every: int = 0,
-         umap_seed: int = -1):
+         umap_seed: int = -1, min_dist: float = 0.1, min_samples: int = 0,
+         cluster_selection: str = "eom", umap_only: bool = False):
+    # Stop before starting anything on Modal if HDBSCAN would need impossible memory
+    # (min_samples defaults to min_cluster_size; see umap_cluster.py).
+    if not umap_only and min_samples == 0 and min_cluster_size > 1000:
+        raise SystemExit(f"--min-cluster-size {min_cluster_size} needs --min-samples too "
+                         f"(e.g. --min-samples 50), or use --umap-only to skip clustering.")
+    if not tag and umap_only:             # UMAP test: name only the UMAP settings
+        fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
+        tag = f"{fit}_nn{n_neighbors}" + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+            + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + "_umap_gpu"
     if not tag:                           # no --tag given: name the outputs after the settings
         # sample part, e.g. "day300000" or "every5"
         fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
         # e.g. "day300000_nn100_mcs150_all_seed42_gpu"
-        tag = f"{fit}_nn{n_neighbors}_mcs{min_cluster_size}" + ("_all" if cluster_all else "") \
+        tag = f"{fit}_nn{n_neighbors}" + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+            + f"_mcs{min_cluster_size}" + (f"_ms{min_samples}" if min_samples > 0 else "") \
+            + ("_leaf" if cluster_selection == "leaf" else "") + ("_all" if cluster_all else "") \
             + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + "_gpu"
     ver = code_version()                  # git commit of the code being run
     print(f"Output tag: {tag} | code version: {ver}")
@@ -178,13 +207,21 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
         print("Warning: uncommitted changes; this run can't be traced to an exact commit.")
     settings = dict(files=files, n_fit=n_fit, n_neighbors=n_neighbors,
                     min_cluster_size=min_cluster_size, cluster_all=cluster_all,
-                    sample_method=sample_method, every=every, umap_seed=umap_seed)
+                    sample_method=sample_method, every=every, umap_seed=umap_seed,
+                    min_dist=min_dist, min_samples=min_samples, cluster_selection=cluster_selection,
+                    umap_only=umap_only)
     # .remote(...) = run run_umap_gpu on a cloud machine with these values and wait for it.
     # files.split(",") turns "a.mat,b.mat" into ["a.mat", "b.mat"].
     run_umap_gpu.remote([f.strip() for f in files.split(",")], n_fit, n_neighbors,
                         min_cluster_size, cluster_all, plot_points, tag, sample_method, every, umap_seed,
-                        ver, settings)
+                        ver, settings, min_dist, min_samples, cluster_selection, umap_only)
+    if umap_only:
+        print("Done (UMAP only). Download with:\n"
+              f"  modal volume get fish-umap /umap_diag_{tag}.png .\n"
+              f"  modal volume get fish-umap /umap_{tag}.npz .")
+        return
     print("Done. Download with:\n"
           f"  modal volume get fish-umap /UMAP_coordinates_{tag}.csv .\n"
           f"  modal volume get fish-umap /Fish_sound_diversity_{tag}.html .\n"
-          f"  modal volume get fish-umap /run_info_{tag}.json .")
+          f"  modal volume get fish-umap /run_info_{tag}.json .\n"
+          f"  modal volume get fish-umap /umap_diag_{tag}.png .")
