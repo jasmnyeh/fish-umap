@@ -83,6 +83,40 @@ def load_features(files):
 
 
 # ===========================================================================
+# 1b. OPTIONAL: FEWER FEATURE DIMENSIONS
+# ===========================================================================
+def reduce_features(pi, sp, PI, f, f_keep=None, pi_bin=None, pi_max=None, pool='mean'):
+    """Keep only frequencies in f_keep=[lo, hi] Hz, and merge rhythm lags into pi_bin-ms bins
+    (up to pi_max ms). Returns the new pi, sp, PI (bin centres, ms) and f (Hz)."""
+    if f_keep is not None:
+        cols = np.flatnonzero((f >= f_keep[0]) & (f <= f_keep[1]))   # bins inside the range
+        if len(cols) == 0:
+            raise SystemExit(f'no frequency bins between {f_keep[0]} and {f_keep[1]} Hz')
+        sp, f = np.ascontiguousarray(sp[:, cols]), f[cols]
+        log(f'spectral features: kept {len(f)} bins, {f[0]:.1f}-{f[-1]:.1f} Hz')
+    if pi_max is not None:
+        if pi_max > PI.max() + 1e-9:
+            raise SystemExit(f'--pi-max {pi_max} ms is beyond the computed lags (up to {PI.max():.2f} ms); '
+                             f'longer lags need new features from soundscape_IR')
+        cols = np.flatnonzero(PI <= pi_max)
+        pi, PI = pi[:, cols], PI[cols]
+    if pi_bin is not None:
+        edges = np.arange(np.floor(PI.min() / pi_bin) * pi_bin, PI.max() + pi_bin, pi_bin)
+        b = np.digitize(PI, edges) - 1                 # which bin each original lag falls in
+        used = np.unique(b)
+        starts = np.searchsorted(b, used)              # first original column of each bin (PI is sorted)
+        if pool == 'max':                              # strongest value in each bin (keeps peak heights)
+            pi = np.maximum.reduceat(pi, starts, axis=1)
+        else:                                          # average of each bin
+            pi = np.add.reduceat(pi, starts, axis=1) / np.bincount(b)[used][None, :]
+        pi = pi.astype(np.float32)
+        PI = edges[used] + pi_bin / 2                  # bin centres
+        log(f'rhythm features: {len(PI)} bins of {pi_bin} ms ({pool}), '
+            f'{edges[used[0]]:.2f}-{edges[used[-1]] + pi_bin:.2f} ms')
+    return pi, sp, PI, f
+
+
+# ===========================================================================
 # 2. SCALING EACH DETECTION'S FEATURES TO 0-1 (same as the notebook's MinMaxScaler)
 # ===========================================================================
 def row_minmax_(X, chunk=200_000):
@@ -247,19 +281,34 @@ def bin_by_umap(emb, X, width=0.5):
 # 6b. DIAGNOSTIC FIGURE: is there density structure for HDBSCAN to find?
 # ===========================================================================
 def save_diagnostic(path, umap_temporal, umap_spectral, title=''):
-    """Histograms of each UMAP axis + 2-D density (log colour), saved as a PNG."""
+    """Histograms of each UMAP axis + 2-D density (log colour), saved as a PNG.
+
+    Axis limits cover the central 99.9% of detections (not the few extreme outliers), so the
+    main body fills each panel and plots from different runs are easier to compare. Each
+    histogram uses 300 bars across that range; the title says how many detections fall outside.
+    """
     import matplotlib
     matplotlib.use('Agg')                 # draw to a file; no screen needed
     import matplotlib.pyplot as plt
+
+    def limits(v):
+        lo, hi = np.percentile(v, [0.05, 99.95])   # ignore the most extreme 0.1%
+        pad = 0.03 * (hi - lo)
+        return lo - pad, hi + pad
+
+    xl, yl = limits(umap_temporal), limits(umap_spectral)
+    inside = ((umap_temporal >= xl[0]) & (umap_temporal <= xl[1]) &
+              (umap_spectral >= yl[0]) & (umap_spectral <= yl[1]))
     fig, ax = plt.subplots(1, 3, figsize=(16, 4.5))
-    ax[0].hist(umap_temporal, bins=300)   # how many detections at each position on the axis
-    ax[0].set_title('UMAP-Temporal: detections per position')
-    ax[1].hist(umap_spectral, bins=300)
-    ax[1].set_title('UMAP-Spectral: detections per position')
-    h = ax[2].hexbin(umap_temporal, umap_spectral, gridsize=200, bins='log', cmap='viridis')
+    ax[0].hist(umap_temporal, bins=300, range=xl)   # detections per position, within the limits
+    ax[0].set_title(f'UMAP-Temporal (full range {umap_temporal.min():.1f} to {umap_temporal.max():.1f})')
+    ax[1].hist(umap_spectral, bins=300, range=yl)
+    ax[1].set_title(f'UMAP-Spectral (full range {umap_spectral.min():.1f} to {umap_spectral.max():.1f})')
+    h = ax[2].hexbin(umap_temporal[inside], umap_spectral[inside], gridsize=200, bins='log',
+                     cmap='viridis', extent=(*xl, *yl))
     fig.colorbar(h, ax=ax[2], label='detections (log)')
     ax[2].set_title('2-D density')
-    fig.suptitle(title)
+    fig.suptitle(f'{title}\n{(~inside).sum():,} detections ({(~inside).mean():.2%}) outside the plotted area')
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
@@ -366,6 +415,14 @@ def main():
                    help='stop after UMAP (use with --save-umap); cluster later with --from-umap')
     p.add_argument('--from-umap', default=None,
                    help='skip loading and UMAP: read a --save-umap .npz, then cluster and save')
+    p.add_argument('--f-keep', type=float, nargs=2, default=None, metavar=('LO', 'HI'),
+                   help='keep only spectral bins between LO and HI Hz, e.g. --f-keep 50 600')
+    p.add_argument('--pi-bin', type=float, default=None,
+                   help='merge rhythm lags into bins this many ms wide, e.g. --pi-bin 2.5')
+    p.add_argument('--pi-max', type=float, default=None,
+                   help='keep rhythm lags up to this many ms (at most what the features contain)')
+    p.add_argument('--pi-pool', choices=['mean', 'max'], default='mean',
+                   help="how lags are merged into a bin: 'mean' (default) or 'max'")
     p.add_argument('--code-version', default='unknown',
                    help='git commit of this code (filled in by the Modal launchers)')
     a = p.parse_args()                    # a.n_fit, a.gpu, ... now hold the chosen values
@@ -416,9 +473,14 @@ def main():
             a.html = None
         if a.diag_png:
             save_diagnostic(a.diag_png, umap_temporal, umap_spectral, a.from_umap)
+        if a.umap_only:                   # e.g. only redrawing the diagnostic plot
+            log('--umap-only: stopping before clustering')
+            return
     else:
         # ---- step 1: load and merge ----
         t, pi, sp, PI, f = load_features(a.files)
+        if a.f_keep or a.pi_bin or a.pi_max:
+            pi, sp, PI, f = reduce_features(pi, sp, PI, f, a.f_keep, a.pi_bin, a.pi_max, a.pi_pool)
         n = len(t)
         log(f'{n:,} detections | PI_result {pi.shape} | spectral_result {sp.shape} | '
             f'features in RAM ~{(pi.nbytes + sp.nbytes) / 1e9:.1f} GB')

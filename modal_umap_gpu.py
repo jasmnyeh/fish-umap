@@ -101,7 +101,8 @@ def write_run_info(path, info):
 def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: int,
                  cluster_all: bool, plot_points: int, tag: str, sample_method: str, every: int, umap_seed: int,
                  code_ver: str, settings: dict,
-                 min_dist: float, min_samples: int, cluster_selection: str, umap_only: bool):
+                 min_dist: float, min_samples: int, cluster_selection: str, umap_only: bool,
+                 f_keep: str, pi_bin: float, pi_max: float, pi_pool: str):
     import subprocess                     # lets Python start another program (the script)
     import time
     started = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -119,6 +120,14 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
     # hours for millions of points; the normal CPU HDBSCAN uses a k-d tree on 2-D points and
     # takes minutes. A bonus: the UMAP results are saved before clustering starts.
     npz = f"/data/umap_{tag}.npz"         # where step 1 saves the UMAP results
+    # optional feature reduction (see reduce_features in umap_cluster.py)
+    red = []
+    if f_keep:
+        red += ["--f-keep", *f_keep.split(",")]          # "50,600" -> --f-keep 50 600
+    if pi_bin > 0:
+        red += ["--pi-bin", str(pi_bin), "--pi-pool", pi_pool]
+    if pi_max > 0:
+        red += ["--pi-max", str(pi_max)]
 
     # ---- step 1 command. Equivalent to typing:
     #   python -u -m cuml.accel /root/umap_cluster.py /data/a.mat /data/b.mat --gpu ... --umap-only
@@ -136,7 +145,8 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
              "--sample-method", sample_method,
              "--save-umap", npz,          # save the UMAP results ...
              "--umap-only",               # ... and stop before clustering
-             "--code-version", code_ver]  # recorded in the log and the .npz
+             "--code-version", code_ver,  # recorded in the log and the .npz
+             *red]                        # feature reduction, if any
     if every > 0:                         # optional settings are only added when used
         step1 += ["--every", str(every)]
     if umap_seed >= 0:                    # -1 (the default) means "no seed"
@@ -183,21 +193,28 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
          min_cluster_size: int = 150, cluster_all: bool = True, plot_points: int = 200_000,
          tag: str = "", sample_method: str = "day", every: int = 0,
          umap_seed: int = -1, min_dist: float = 0.1, min_samples: int = 0,
-         cluster_selection: str = "eom", umap_only: bool = False):
+         cluster_selection: str = "eom", umap_only: bool = False,
+         f_keep: str = "", pi_bin: float = 0, pi_max: float = 0, pi_pool: str = "mean"):
     # Stop before starting anything on Modal if HDBSCAN would need impossible memory
     # (min_samples defaults to min_cluster_size; see umap_cluster.py).
     if not umap_only and min_samples == 0 and min_cluster_size > 1000:
         raise SystemExit(f"--min-cluster-size {min_cluster_size} needs --min-samples too "
                          f"(e.g. --min-samples 50), or use --umap-only to skip clustering.")
+    # feature part of the output name, e.g. "_f50-600_pi2.5" (empty when features are unchanged)
+    feat = (f"_f{f_keep.replace(',', '-')}" if f_keep else "") \
+        + (f"_pi{pi_bin:g}" + ("max" if pi_pool == "max" else "") if pi_bin > 0 else "") \
+        + (f"_lag{pi_max:g}" if pi_max > 0 else "")
     if not tag and umap_only:             # UMAP test: name only the UMAP settings
         fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
-        tag = f"{fit}_nn{n_neighbors}" + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+        tag = f"{fit}{feat}_nn{n_neighbors}" \
+            + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
             + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + "_umap_gpu"
     if not tag:                           # no --tag given: name the outputs after the settings
         # sample part, e.g. "day300000" or "every5"
         fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
         # e.g. "day300000_nn100_mcs150_all_seed42_gpu"
-        tag = f"{fit}_nn{n_neighbors}" + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+        tag = f"{fit}{feat}_nn{n_neighbors}" \
+            + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
             + f"_mcs{min_cluster_size}" + (f"_ms{min_samples}" if min_samples > 0 else "") \
             + ("_leaf" if cluster_selection == "leaf" else "") + ("_all" if cluster_all else "") \
             + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + "_gpu"
@@ -209,12 +226,14 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
                     min_cluster_size=min_cluster_size, cluster_all=cluster_all,
                     sample_method=sample_method, every=every, umap_seed=umap_seed,
                     min_dist=min_dist, min_samples=min_samples, cluster_selection=cluster_selection,
-                    umap_only=umap_only)
+                    umap_only=umap_only, f_keep=f_keep, pi_bin=pi_bin, pi_max=pi_max,
+                    pi_pool=pi_pool)
     # .remote(...) = run run_umap_gpu on a cloud machine with these values and wait for it.
     # files.split(",") turns "a.mat,b.mat" into ["a.mat", "b.mat"].
     run_umap_gpu.remote([f.strip() for f in files.split(",")], n_fit, n_neighbors,
                         min_cluster_size, cluster_all, plot_points, tag, sample_method, every, umap_seed,
-                        ver, settings, min_dist, min_samples, cluster_selection, umap_only)
+                        ver, settings, min_dist, min_samples, cluster_selection, umap_only,
+                        f_keep, pi_bin, pi_max, pi_pool)
     if umap_only:
         print("Done (UMAP only). Download with:\n"
               f"  modal volume get fish-umap /umap_diag_{tag}.png .\n"
