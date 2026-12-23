@@ -1,0 +1,236 @@
+"""
+Run umap_cluster_t2d.py on Modal: a 2-D UMAP for the rhythm features and a 1-D UMAP for the
+spectral features (on an L4 GPU), then HDBSCAN on all 3 coordinates (on the CPU).
+
+Same volume, options and two-step design as modal_umap_gpu.py, plus --temporal-dims (default 2).
+Keep umap_cluster_t2d.py and umap_cluster.py in the same folder as this file.
+
+    modal run --detach modal_umap_gpu_t2d.py --files a.mat,b.mat --f-keep 50,600 --n-fit 100000 \
+        --n-neighbors 30 --min-dist 0 --min-cluster-size 20000 --min-samples 50 --tag my_run
+
+Outputs get a "_t2d" in their names, e.g. /UMAP_coordinates_day100000_nn30_md0_mcs20000_ms50_all_t2d_gpu.csv
+"""
+import os                                 # file paths
+
+import modal                              # Modal's Python library
+
+# An "App" groups the functions Modal runs; the name appears on the Modal website.
+app = modal.App("fish-umap-gpu-t2d")
+# The storage volume holding your .mat files (and where results go). The same volume
+# as the CPU version; create_if_missing makes it if it does not exist yet.
+volume = modal.Volume.from_name("fish-umap", create_if_missing=True)
+
+# ---------------------------------------------------------------------------
+# The software environment ("image") the cloud machine runs.
+# Built once on the first run; later runs reuse it (that's why the first run is slower).
+# ---------------------------------------------------------------------------
+# Base image as in the RAPIDS-on-Modal guide: CUDA runtime + Ubuntu's Python (Modal's own
+# Python build is not compatible with numba, which umap-learn and cuML need).
+setup = [
+    # install Ubuntu's Python 3, pip and curl (a download tool)
+    "RUN apt-get update && apt-get install -y python3 python3-pip python3-venv curl",
+    # make the command `python` point to Python 3
+    "RUN ln -sf /usr/bin/python3 /usr/bin/python",
+    # install uv, a fast Python package installer Modal uses for uv_pip_install below
+    "RUN curl -LsSf https://astral.sh/uv/install.sh | env INSTALLER_DIR=/usr/local/bin sh",
+]
+image = (
+    # Start from NVIDIA's official image with the CUDA 13 runtime (the libraries GPU programs
+    # need) on Ubuntu 24.04, and run the setup commands above on top of it.
+    modal.Image.from_registry("nvidia/cuda:13.1.1-runtime-ubuntu24.04",
+                              setup_dockerfile_commands=setup)
+    .entrypoint([])                       # don't run NVIDIA's start-up banner (keeps logs clean)
+    .uv_pip_install(                      # install the Python packages:
+        "cuml-cu13==26.10.*",             # NVIDIA cuML for CUDA 13 (contains cuml.accel)
+        # versions inside cuml.accel's tested ranges; cuML recommends numba<0.62
+        "umap-learn>=0.5.7,<=0.5.12", "hdbscan>=0.8.39,<=0.8.44", "numba<0.62",
+        "scipy", "pandas", "plotly", "matplotlib",   # .mat files, CSV, HTML figure, diagnostic PNG
+    )
+    # copy umap_cluster.py (from the same folder as this file) into the image
+    .add_local_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "umap_cluster.py"),
+                    "/root/umap_cluster.py")              # helper functions used by the 2-D script
+    .add_local_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "umap_cluster_t2d.py"),
+                    "/root/umap_cluster_t2d.py")
+)
+
+
+def code_version():
+    """Git commit of the folder this file is in, e.g. "3f2a9c1", or "3f2a9c1-modified" if
+    there are uncommitted changes. Runs on YOUR side (Colab), where the git repo is."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        h = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=here,
+                           capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=here,
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return h + ("-modified" if dirty else "")
+    except Exception:                     # not a git folder, or git not installed
+        return "unknown"
+
+
+def write_run_info(path, info):
+    """Save a small JSON record of a run (code version, settings, times) next to its results."""
+    import json
+    with open(path, "w") as fh:
+        json.dump(info, fh, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# The function that runs IN THE CLOUD. The decorator says what machine it gets.
+# ---------------------------------------------------------------------------
+@app.function(
+    image=image,                          # the environment defined above
+    gpu="L4",             # 24 GB GPU memory; use "L40S" (48 GB) if the GPU runs out of memory
+    cpu=8.0,                              # 8 physical CPU cores (loading, scaling, pulse intervals, saving)
+    memory=32768,         # MiB; system RAM is still needed to load the .mat files
+    volumes={"/data": volume},            # your volume appears as the folder /data
+    timeout=12 * 3600,                    # stop after 12 hours at most (seconds)
+)
+def run_umap_gpu_t2d(files: list, n_fit: int, n_neighbors: int, min_cluster_size: int,
+                 cluster_all: bool, plot_points: int, tag: str, sample_method: str, every: int, umap_seed: int,
+                 code_ver: str, settings: dict,
+                 min_dist: float, min_samples: int, cluster_selection: str, umap_only: bool,
+                 f_keep: str, pi_bin: float, pi_max: float, pi_pool: str, temporal_dims: int):
+    import subprocess                     # lets Python start another program (the script)
+    import time
+    started = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"Code version (git commit): {code_ver}", flush=True)
+
+    # Print the GPU's name and memory at the top of the log (e.g. "NVIDIA L4, 23034 MiB").
+    # check=False: don't stop if this informational command fails.
+    subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv"], check=False)
+    print(f"Outputs: /UMAP_coordinates_{tag}.csv and /Fish_sound_diversity_{tag}.html", flush=True)
+    # The work runs in TWO steps, as two separate programs:
+    #   Step 1 (GPU): load the files, run both UMAPs under cuml.accel, save the results to an
+    #                 .npz file in the volume, and stop before clustering (--umap-only).
+    #   Step 2 (CPU): plain Python, WITHOUT cuml.accel, reads that .npz and runs HDBSCAN.
+    # Why: cuML's GPU HDBSCAN compares every pair of points (brute force), which takes many
+    # hours for millions of points; the normal CPU HDBSCAN uses a k-d tree on 2-D points and
+    # takes minutes. A bonus: the UMAP results are saved before clustering starts.
+    npz = f"/data/umap_{tag}.npz"         # where step 1 saves the UMAP results
+    # optional feature reduction (see reduce_features in umap_cluster.py)
+    red = []
+    if f_keep:
+        red += ["--f-keep", *f_keep.split(",")]          # "50,600" -> --f-keep 50 600
+    if pi_bin > 0:
+        red += ["--pi-bin", str(pi_bin), "--pi-pool", pi_pool]
+    if pi_max > 0:
+        red += ["--pi-max", str(pi_max)]
+
+    # ---- step 1 command. Equivalent to typing:
+    #   python -u -m cuml.accel /root/umap_cluster_t2d.py /data/a.mat /data/b.mat --gpu ... --umap-only
+    #   -u            : print log lines immediately (unbuffered)
+    #   -m cuml.accel : switch on GPU acceleration, THEN run umap_cluster_t2d.py; from then on,
+    #                   `import umap` inside the script gets the GPU version
+    step1 = ["python", "-u", "-m", "cuml.accel", "/root/umap_cluster_t2d.py",
+             *[f"/data/{f.lstrip('/')}" for f in files],   # each input file, as a path in the volume
+             "--gpu",                     # tells the script to use its GPU path (cosine, no low_memory)
+             "--temporal-dims", str(temporal_dims),   # rhythm features -> this many UMAP dimensions
+             "--n-fit", str(n_fit),       # all numbers must be text on a command line, hence str()
+             "--n-neighbors", str(n_neighbors),
+             "--min-dist", str(min_dist),     # UMAP packing (0 = tight)
+             "--diag-png", f"/data/umap_diag_{tag}.png",   # histograms + 2-D density
+             "--sample-method", sample_method,
+             "--save-umap", npz,          # save the UMAP results ...
+             "--umap-only",               # ... and stop before clustering
+             "--code-version", code_ver,  # recorded in the log and the .npz
+             *red]                        # feature reduction, if any
+    if every > 0:                         # optional settings are only added when used
+        step1 += ["--every", str(every)]
+    if umap_seed >= 0:                    # -1 (the default) means "no seed"
+        step1 += ["--umap-seed", str(umap_seed)]
+    # Run step 1 and wait. check=True: if it fails, this function fails too, so the run is
+    # shown as failed on Modal (with the error in the log).
+    subprocess.run(step1, check=True)
+    volume.commit()                       # keep the .npz even if step 2 fails
+
+    if umap_only:                         # --umap-only: testing UMAP settings, no clustering
+        write_run_info(f"/data/run_info_{tag}.json",
+                       dict(tag=tag, code_version=code_ver, settings=settings, gpu="L4",
+                            started=started, finished=time.strftime("%Y-%m-%d %H:%M:%S")))
+        volume.commit()
+        return
+
+    # ---- step 2 command: plain `python` (no -m cuml.accel), so HDBSCAN runs on the CPU
+    step2 = ["python", "-u", "/root/umap_cluster_t2d.py",
+             "--from-umap", npz,          # start from step 1's results
+             "--out", f"/data/UMAP_coordinates_{tag}.csv",        # results go into the volume
+             "--html", f"/data/Fish_sound_diversity_{tag}.html",
+             "--min-cluster-size", str(min_cluster_size),
+             "--cluster-selection", cluster_selection,   # 'eom' or 'leaf'
+             "--plot-points", str(plot_points),
+             "--code-version", code_ver]
+    if min_samples > 0:                   # 0 (the default) = same as min_cluster_size
+        step2 += ["--min-samples", str(min_samples)]
+    if cluster_all:
+        step2.append("--cluster-all")
+    subprocess.run(step2, check=True)
+    # a small JSON record of this run, next to its results
+    write_run_info(f"/data/run_info_{tag}.json",
+                   dict(tag=tag, code_version=code_ver, settings=settings, gpu="L4",
+                        started=started, finished=time.strftime("%Y-%m-%d %H:%M:%S")))
+    volume.commit()                       # save the new files in the volume permanently
+
+
+# ---------------------------------------------------------------------------
+# The function that runs ON YOUR SIDE when you type `modal run modal_umap_gpu.py ...`.
+# Each parameter becomes a command-line option: n_fit -> --n-fit, cluster_all -> --cluster-all.
+# ---------------------------------------------------------------------------
+@app.local_entrypoint()
+def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neighbors: int = 100,
+         min_cluster_size: int = 150, cluster_all: bool = True, plot_points: int = 200_000,
+         tag: str = "", sample_method: str = "day", every: int = 0,
+         umap_seed: int = -1, min_dist: float = 0.1, min_samples: int = 0,
+         cluster_selection: str = "eom", umap_only: bool = False,
+         f_keep: str = "", pi_bin: float = 0, pi_max: float = 0, pi_pool: str = "mean",
+         temporal_dims: int = 2):
+    # Stop before starting anything on Modal if HDBSCAN would need impossible memory
+    # (min_samples defaults to min_cluster_size; see umap_cluster.py).
+    if not umap_only and min_samples == 0 and min_cluster_size > 1000:
+        raise SystemExit(f"--min-cluster-size {min_cluster_size} needs --min-samples too "
+                         f"(e.g. --min-samples 50), or use --umap-only to skip clustering.")
+    # feature part of the output name, e.g. "_f50-600_pi2.5" (empty when features are unchanged)
+    feat = (f"_f{f_keep.replace(',', '-')}" if f_keep else "") \
+        + (f"_pi{pi_bin:g}" + ("max" if pi_pool == "max" else "") if pi_bin > 0 else "") \
+        + (f"_lag{pi_max:g}" if pi_max > 0 else "")
+    if not tag and umap_only:             # UMAP test: name only the UMAP settings
+        fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
+        tag = f"{fit}{feat}_nn{n_neighbors}" \
+            + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+            + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + f"_umap_t{temporal_dims}d_gpu"
+    if not tag:                           # no --tag given: name the outputs after the settings
+        # sample part, e.g. "day300000" or "every5"
+        fit = f"every{every}" if (sample_method == "every" and every > 0) else f"{sample_method}{n_fit}"
+        # e.g. "day300000_nn100_mcs150_all_seed42_gpu"
+        tag = f"{fit}{feat}_nn{n_neighbors}" \
+            + (f"_md{min_dist:g}" if min_dist != 0.1 else "") \
+            + f"_mcs{min_cluster_size}" + (f"_ms{min_samples}" if min_samples > 0 else "") \
+            + ("_leaf" if cluster_selection == "leaf" else "") + ("_all" if cluster_all else "") \
+            + (f"_seed{umap_seed}" if umap_seed >= 0 else "") + f"_t{temporal_dims}d_gpu"
+    ver = code_version()                  # git commit of the code being run
+    print(f"Output tag: {tag} | code version: {ver}")
+    if ver.endswith("-modified"):
+        print("Warning: uncommitted changes; this run can't be traced to an exact commit.")
+    settings = dict(files=files, n_fit=n_fit, n_neighbors=n_neighbors,
+                    min_cluster_size=min_cluster_size, cluster_all=cluster_all,
+                    sample_method=sample_method, every=every, umap_seed=umap_seed,
+                    min_dist=min_dist, min_samples=min_samples, cluster_selection=cluster_selection,
+                    umap_only=umap_only, f_keep=f_keep, pi_bin=pi_bin, pi_max=pi_max,
+                    pi_pool=pi_pool, temporal_dims=temporal_dims)
+    # .remote(...) = run run_umap_gpu on a cloud machine with these values and wait for it.
+    # files.split(",") turns "a.mat,b.mat" into ["a.mat", "b.mat"].
+    run_umap_gpu_t2d.remote([f.strip() for f in files.split(",")], n_fit, n_neighbors,
+                        min_cluster_size, cluster_all, plot_points, tag, sample_method, every, umap_seed,
+                        ver, settings, min_dist, min_samples, cluster_selection, umap_only,
+                        f_keep, pi_bin, pi_max, pi_pool, temporal_dims)
+    if umap_only:
+        print("Done (UMAP only). Download with:\n"
+              f"  modal volume get fish-umap /umap_diag_{tag}.png .\n"
+              f"  modal volume get fish-umap /umap_{tag}.npz .")
+        return
+    print("Done. Download with:\n"
+          f"  modal volume get fish-umap /UMAP_coordinates_{tag}.csv .\n"
+          f"  modal volume get fish-umap /Fish_sound_diversity_{tag}.html .\n"
+          f"  modal volume get fish-umap /run_info_{tag}.json .\n"
+          f"  modal volume get fish-umap /umap_diag_{tag}.png .")
