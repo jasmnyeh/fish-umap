@@ -210,7 +210,9 @@ def umap_1d(X, fit_idx, rest_idx, n_neighbors, chunk, gpu=False, seed=None, min_
         prep = lambda B: B                # no preparation needed: rows go to UMAP as they are
         reducer = umap.UMAP(metric='correlation', n_components=1, n_neighbors=n_neighbors, **kw)
         log(f'  fitting UMAP (correlation) on {len(fit_idx):,} rows')
+        t0 = time.time()
         reducer.fit(X[fit_idx])           # learn the 1-D map from the sample
+        log(f'  fit finished in {(time.time() - t0) / 60:.1f} min')
     else:
         # ---- GPU path ----
         # cuML's UMAP uses NN-descent above 50,000 rows, which has no 'correlation' metric.
@@ -227,7 +229,9 @@ def umap_1d(X, fit_idx, rest_idx, n_neighbors, chunk, gpu=False, seed=None, min_
             try:
                 log(f'  fitting UMAP ({metric} on centred rows, GPU) on {len(fit_idx):,} rows')
                 reducer = umap.UMAP(metric=metric, n_components=1, n_neighbors=n_neighbors, **kw)
+                t0 = time.time()
                 reducer.fit(Xfit)         # under cuml.accel this runs on the GPU
+                log(f'  fit finished in {(time.time() - t0) / 60:.1f} min')
                 break                     # it worked: stop trying metrics
             except (NotImplementedError, ValueError) as e:
                 # cuML refused this metric (the error you saw for 'correlation'): log and try the next
@@ -319,16 +323,19 @@ def save_diagnostic(path, umap_temporal, umap_spectral, title=''):
 # 7. THE INTERACTIVE FIGURE (same layout as the notebook), saved as HTML
 # ===========================================================================
 def save_figure(path, umap_temporal, umap_spectral, cluster, temporal_matrix, spectral_matrix,
-                PI, f, n_plot, rng):
-    """Interactive figure laid out like the notebook's, saved as a standalone HTML file."""
+                PI, f, n_plot, rng, hide_noise=False):
+    """Interactive figure laid out like the notebook's, saved as a standalone HTML file.
+    hide_noise=True leaves the noise detections (cluster 0) out of the scatter."""
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
     n = len(cluster)                      # number of detections
-    if n > n_plot:  # a browser cannot draw millions of points; plot a random subset
-        idx = np.sort(rng.choice(n, size=n_plot, replace=False))
+    # the detections that may be drawn: all of them, or only those in a cluster (not 0)
+    shown = np.flatnonzero(cluster > 0) if hide_noise else np.arange(n)
+    if len(shown) > n_plot:  # a browser cannot draw millions of points; plot a random subset
+        idx = np.sort(rng.choice(shown, size=n_plot, replace=False))
     else:
-        idx = np.arange(n)                # few enough: plot them all
+        idx = shown                       # few enough: plot them all
 
     # 3x3 grid: big scatter top-left (2x2), tall heatmap right, wide heatmap bottom
     fig = make_subplots(rows=3, cols=3,
@@ -355,8 +362,10 @@ def save_figure(path, umap_temporal, umap_spectral, cluster, temporal_matrix, sp
     fig.update_yaxes(title_text='Inter-pulse interval (ms)', row=3, col=1)
     fig.update_xaxes(title_text='Frequency (Hz)', row=1, col=3)
     title = 'Fish sound diversity'
-    if len(idx) < n:                      # say in the title when only a subset is drawn
-        title += f' ({len(idx):,} of {n:,} detections plotted; heatmaps use all)'
+    if hide_noise:                        # say how much was left out as noise
+        title += f' (noise hidden: {n - len(shown):,} detections, {(n - len(shown)) / n:.1%})'
+    if len(idx) < len(shown):             # say in the title when only a subset is drawn
+        title += f' ({len(idx):,} of {len(shown):,} detections plotted; heatmaps use all)'
     fig.update_layout(title=title, height=800, width=800,
                       coloraxis2=dict(colorscale='Jet', showscale=False),   # bottom heatmap colours
                       coloraxis3=dict(colorscale='Jet'))                    # right heatmap colours
@@ -403,6 +412,8 @@ def main():
                    help='also save the interactive figure to this .html file')
     p.add_argument('--plot-points', type=int, default=200_000,
                    help='max detections drawn in the scatter of the HTML figure')
+    p.add_argument('--hide-noise', action='store_true',
+                   help='leave noise detections (cluster 0) out of the scatter of the HTML figure')
     p.add_argument('--umap-seed', type=int, default=None,
                    help='random_state for both UMAPs (reproducible; slower on CPU)')
     p.add_argument('--gpu', action='store_true',
@@ -562,7 +573,7 @@ def main():
     # ---- step 7: the figure, if --html was given ----
     if a.html:
         save_figure(a.html, umap_temporal, umap_spectral, cluster, temporal_matrix,
-                    spectral_matrix, PI, f, a.plot_points, rng)
+                    spectral_matrix, PI, f, a.plot_points, rng, a.hide_noise)
 
 
 # Run main() only when this file is started as a script (not when it is imported)
