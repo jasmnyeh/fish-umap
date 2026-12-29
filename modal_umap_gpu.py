@@ -58,6 +58,7 @@ image = (
         # versions inside cuml.accel's tested ranges; cuML recommends numba<0.62
         "umap-learn>=0.5.7,<=0.5.12", "hdbscan>=0.8.39,<=0.8.44", "numba<0.62",
         "scipy", "pandas", "plotly", "matplotlib",   # .mat files, CSV, HTML figure, diagnostic PNG
+        "psutil",                         # CPU and memory readings for the monitor
     )
     # copy umap_cluster.py (from the same folder as this file) into the image
     .add_local_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), "umap_cluster.py"),
@@ -80,6 +81,56 @@ def code_version():
         return "unknown"
 
 
+def start_monitor(every_s):
+    """Print GPU, CPU and memory use to the log every `every_s` seconds (runs in the background).
+
+    How to read it: "GPU 0% busy" with "CPU 100%" for a long time means the work is running on
+    ONE CPU core, not on the GPU (e.g. a CPU fallback); "GPU 90% busy" means the GPU is working.
+    CPU is in % of one core: 400% = 4 cores fully busy."""
+    import subprocess
+    import threading
+    import time
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    procs = {}                            # keep Process objects, so cpu_percent() measures between calls
+
+    def one_line():
+        parts = []
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
+                                "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=30).stdout.strip().split(",")
+            parts.append(f"GPU {q[0].strip()}% busy, GPU memory {int(q[1]) / 1024:.1f}/{int(q[2]) / 1024:.1f} GB")
+        except Exception:
+            parts.append("GPU: no reading")
+        if psutil:
+            try:
+                me = psutil.Process()
+                alive = [me] + me.children(recursive=True)
+                cpu = rss = 0.0
+                for pr in alive:
+                    pr = procs.setdefault(pr.pid, pr)
+                    try:
+                        cpu += pr.cpu_percent(None)
+                        rss += pr.memory_info().rss
+                    except psutil.Error:
+                        pass
+                parts.append(f"CPU {cpu:.0f}% of one core, RAM {rss / 2**30:.1f} GB")
+            except Exception:
+                parts.append("CPU/RAM: no reading")
+        return " | ".join(parts)
+
+    def loop():
+        one_line()                        # first call only starts the CPU measurement
+        while True:
+            time.sleep(every_s)
+            print(f"[monitor {time.strftime('%H:%M:%S')}] {one_line()}", flush=True)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def write_run_info(path, info):
     """Save a small JSON record of a run (code version, settings, times) next to its results."""
     import json
@@ -92,7 +143,7 @@ def write_run_info(path, info):
 # ---------------------------------------------------------------------------
 @app.function(
     image=image,                          # the environment defined above
-    gpu="L4",             # 24 GB GPU memory; use "L40S" (48 GB) if the GPU runs out of memory
+    gpu="L4",             # default GPU (24 GB); change per run with --gpu-type (see main)
     cpu=4.0,                              # 4 physical CPU cores (loading, scaling, saving run on CPU)
     memory=32768,         # MiB; system RAM is still needed to load the .mat files
     volumes={"/data": volume},            # your volume appears as the folder /data
@@ -102,16 +153,21 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
                  cluster_all: bool, plot_points: int, tag: str, sample_method: str, every: int, umap_seed: int,
                  code_ver: str, settings: dict,
                  min_dist: float, min_samples: int, cluster_selection: str, umap_only: bool,
-                 f_keep: str, pi_bin: float, pi_max: float, pi_pool: str):
+                 f_keep: str, pi_bin: float, pi_max: float, pi_pool: str, hide_noise: bool = False,
+                 gpu_type: str = "L4", accel_verbose: bool = True, monitor_s: int = 120):
     import subprocess                     # lets Python start another program (the script)
     import time
     started = time.strftime("%Y-%m-%d %H:%M:%S")
+    if monitor_s > 0:                     # GPU/CPU/memory use in the log every monitor_s seconds
+        start_monitor(monitor_s)
     print(f"Code version (git commit): {code_ver}", flush=True)
 
     # Print the GPU's name and memory at the top of the log (e.g. "NVIDIA L4, 23034 MiB").
     # check=False: don't stop if this informational command fails.
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv"], check=False)
-    print(f"Outputs: /UMAP_coordinates_{tag}.csv and /Fish_sound_diversity_{tag}.html", flush=True)
+    # with --hide-noise the figure gets its own name, so it does not replace the full one
+    html = f"Fish_sound_diversity_{tag}" + ("_nonoise" if hide_noise else "") + ".html"
+    print(f"Outputs: /UMAP_coordinates_{tag}.csv and /{html}", flush=True)
     # The work runs in TWO steps, as two separate programs:
     #   Step 1 (GPU): load the files, run both UMAPs under cuml.accel, save the results to an
     #                 .npz file in the volume, and stop before clustering (--umap-only).
@@ -134,7 +190,8 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
     #   -u            : print log lines immediately (unbuffered)
     #   -m cuml.accel : switch on GPU acceleration, THEN run umap_cluster.py; from then on,
     #                   `import umap` inside the script gets the GPU version
-    step1 = ["python", "-u", "-m", "cuml.accel", "/root/umap_cluster.py",
+    #   -v            : cuml.accel logs whether each UMAP call "ran on GPU" or fell back to CPU (and why)
+    step1 = ["python", "-u", "-m", "cuml.accel", *(["-v"] if accel_verbose else []), "/root/umap_cluster.py",
              *[f"/data/{f.lstrip('/')}" for f in files],   # each input file, as a path in the volume
              "--gpu",                     # tells the script to use its GPU path (cosine, no low_memory)
              "--html", "unused.html",     # makes step 1 compute the heatmap data (figure is made in step 2)
@@ -158,7 +215,7 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
 
     if umap_only:                         # --umap-only: testing UMAP settings, no clustering
         write_run_info(f"/data/run_info_{tag}.json",
-                       dict(tag=tag, code_version=code_ver, settings=settings, gpu="L4",
+                       dict(tag=tag, code_version=code_ver, settings=settings, gpu=gpu_type,
                             started=started, finished=time.strftime("%Y-%m-%d %H:%M:%S")))
         volume.commit()
         return
@@ -167,7 +224,7 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
     step2 = ["python", "-u", "/root/umap_cluster.py",
              "--from-umap", npz,          # start from step 1's results
              "--out", f"/data/UMAP_coordinates_{tag}.csv",        # results go into the volume
-             "--html", f"/data/Fish_sound_diversity_{tag}.html",
+             "--html", f"/data/{html}",
              "--min-cluster-size", str(min_cluster_size),
              "--cluster-selection", cluster_selection,   # 'eom' or 'leaf'
              "--plot-points", str(plot_points),
@@ -176,10 +233,12 @@ def run_umap_gpu(files: list, n_fit: int, n_neighbors: int, min_cluster_size: in
         step2 += ["--min-samples", str(min_samples)]
     if cluster_all:
         step2.append("--cluster-all")
+    if hide_noise:                        # leave cluster 0 (noise) out of the HTML scatter
+        step2.append("--hide-noise")
     subprocess.run(step2, check=True)
     # a small JSON record of this run, next to its results
     write_run_info(f"/data/run_info_{tag}.json",
-                   dict(tag=tag, code_version=code_ver, settings=settings, gpu="L4",
+                   dict(tag=tag, code_version=code_ver, settings=settings, gpu=gpu_type,
                         started=started, finished=time.strftime("%Y-%m-%d %H:%M:%S")))
     volume.commit()                       # save the new files in the volume permanently
 
@@ -194,7 +253,9 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
          tag: str = "", sample_method: str = "day", every: int = 0,
          umap_seed: int = -1, min_dist: float = 0.1, min_samples: int = 0,
          cluster_selection: str = "eom", umap_only: bool = False,
-         f_keep: str = "", pi_bin: float = 0, pi_max: float = 0, pi_pool: str = "mean"):
+         f_keep: str = "", pi_bin: float = 0, pi_max: float = 0, pi_pool: str = "mean",
+         hide_noise: bool = False, gpu_type: str = "L4", cpu: float = 4.0, memory: int = 32768,
+         accel_verbose: bool = True, monitor_s: int = 120):
     # Stop before starting anything on Modal if HDBSCAN would need impossible memory
     # (min_samples defaults to min_cluster_size; see umap_cluster.py).
     if not umap_only and min_samples == 0 and min_cluster_size > 1000:
@@ -227,13 +288,17 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
                     sample_method=sample_method, every=every, umap_seed=umap_seed,
                     min_dist=min_dist, min_samples=min_samples, cluster_selection=cluster_selection,
                     umap_only=umap_only, f_keep=f_keep, pi_bin=pi_bin, pi_max=pi_max,
-                    pi_pool=pi_pool)
+                    pi_pool=pi_pool, hide_noise=hide_noise, gpu_type=gpu_type, cpu=cpu, memory=memory)
     # .remote(...) = run run_umap_gpu on a cloud machine with these values and wait for it.
     # files.split(",") turns "a.mat,b.mat" into ["a.mat", "b.mat"].
-    run_umap_gpu.remote([f.strip() for f in files.split(",")], n_fit, n_neighbors,
-                        min_cluster_size, cluster_all, plot_points, tag, sample_method, every, umap_seed,
-                        ver, settings, min_dist, min_samples, cluster_selection, umap_only,
-                        f_keep, pi_bin, pi_max, pi_pool)
+    # with_options: this run's machine. --gpu-type L4 / L40S / A100-80GB / H100 ...,
+    # --cpu (physical cores), --memory (MiB). Each run can use a different machine.
+    print(f"Machine: GPU {gpu_type}, {cpu:g} CPU cores, {memory / 1024:g} GiB RAM")
+    fn = run_umap_gpu.with_options(gpu=gpu_type, cpu=cpu, memory=memory)
+    fn.remote([f.strip() for f in files.split(",")], n_fit, n_neighbors,
+              min_cluster_size, cluster_all, plot_points, tag, sample_method, every, umap_seed,
+              ver, settings, min_dist, min_samples, cluster_selection, umap_only,
+              f_keep, pi_bin, pi_max, pi_pool, hide_noise, gpu_type, accel_verbose, monitor_s)
     if umap_only:
         print("Done (UMAP only). Download with:\n"
               f"  modal volume get fish-umap /umap_diag_{tag}.png .\n"
@@ -241,6 +306,6 @@ def main(files: str = "final_7k.mat,final_13k.mat", n_fit: int = 300_000, n_neig
         return
     print("Done. Download with:\n"
           f"  modal volume get fish-umap /UMAP_coordinates_{tag}.csv .\n"
-          f"  modal volume get fish-umap /Fish_sound_diversity_{tag}.html .\n"
+          f"  modal volume get fish-umap /Fish_sound_diversity_{tag}{'_nonoise' if hide_noise else ''}.html .\n"
           f"  modal volume get fish-umap /run_info_{tag}.json .\n"
           f"  modal volume get fish-umap /umap_diag_{tag}.png .")
